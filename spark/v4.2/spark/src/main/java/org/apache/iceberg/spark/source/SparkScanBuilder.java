@@ -261,13 +261,29 @@ public class SparkScanBuilder extends BaseSparkScanBuilder
 
   private Scan buildBatchScan() {
     Schema projection = projectionWithMetadataColumns();
+    BatchScan batchScan =
+        buildIcebergBatchScan(projection, false /* use residuals */, false /* no stats */);
+
+    if (batchScan != null && readConf().runtimeFilterFileMetricsEnabled()) {
+      // runtime filters are checked against per-file bounds, so the planned tasks must carry the
+      // column stats; load them only for columns that can be offered as runtime filter keys
+      List<String> statsColumns =
+          SparkRuntimeFilterableScan.projectedFieldIdsWithBounds(table(), schema(), projection)
+              .stream()
+              .map(schema()::findColumnName)
+              .collect(Collectors.toList());
+      if (!statsColumns.isEmpty()) {
+        batchScan = batchScan.includeColumnStats(statsColumns);
+      }
+    }
+
     return new SparkBatchQueryScan(
         spark(),
         table(),
         schema(),
         snapshot,
         branch,
-        buildIcebergBatchScan(projection, false /* use residuals */, false /* no stats */),
+        batchScan,
         readConf(),
         projection,
         filters(),
