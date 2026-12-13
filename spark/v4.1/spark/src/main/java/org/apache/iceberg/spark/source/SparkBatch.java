@@ -35,6 +35,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.spark.ImmutableOrcBatchReadConf;
 import org.apache.iceberg.spark.ImmutableParquetBatchReadConf;
@@ -65,6 +66,7 @@ class SparkBatch implements Batch {
   private final boolean executorCacheLocalityEnabled;
   private final int scanHashCode;
   private final boolean cacheDeleteFilesOnExecutors;
+  private final Expression rowGroupFilter;
 
   SparkBatch(
       JavaSparkContext sparkContext,
@@ -75,6 +77,28 @@ class SparkBatch implements Batch {
       List<? extends ScanTaskGroup<?>> taskGroups,
       Schema projection,
       int scanHashCode) {
+    this(
+        sparkContext,
+        table,
+        fileIO,
+        readConf,
+        groupingKeyType,
+        taskGroups,
+        projection,
+        scanHashCode,
+        null);
+  }
+
+  SparkBatch(
+      JavaSparkContext sparkContext,
+      Table table,
+      Supplier<FileIO> fileIO,
+      SparkReadConf readConf,
+      Types.StructType groupingKeyType,
+      List<? extends ScanTaskGroup<?>> taskGroups,
+      Schema projection,
+      int scanHashCode,
+      Expression rowGroupFilter) {
     this.sparkContext = sparkContext;
     this.table = table;
     this.fileIO = fileIO;
@@ -87,6 +111,7 @@ class SparkBatch implements Batch {
     this.executorCacheLocalityEnabled = readConf.executorCacheLocalityEnabled();
     this.scanHashCode = scanHashCode;
     this.cacheDeleteFilesOnExecutors = readConf.cacheDeleteFilesOnExecutors();
+    this.rowGroupFilter = rowGroupFilter;
   }
 
   @Override
@@ -98,6 +123,9 @@ class SparkBatch implements Batch {
         sparkContext.broadcast(SerializableFileIOWithSize.wrap(fileIO.get()));
     String projectionString = SchemaParser.toJson(projection);
     String[][] locations = computePreferredLocations();
+    // runtime filters can hold many values, so they are broadcast once rather than sent per task
+    Broadcast<Expression> rowGroupFilterBroadcast =
+        rowGroupFilter != null ? sparkContext.broadcast(rowGroupFilter) : null;
 
     InputPartition[] partitions = new InputPartition[taskGroups.size()];
 
@@ -111,7 +139,8 @@ class SparkBatch implements Batch {
               projectionString,
               caseSensitive,
               locations != null ? locations[index] : SparkPlanningUtil.NO_LOCATION_PREFERENCE,
-              cacheDeleteFilesOnExecutors);
+              cacheDeleteFilesOnExecutors,
+              rowGroupFilterBroadcast);
     }
 
     return partitions;
