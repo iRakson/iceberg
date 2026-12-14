@@ -472,4 +472,16 @@ public class SparkReadConf {
 
     return Pair.of(startSnapshotId, endSnapshotId);
   }
+
+  public int cadenceStatsMaxSnapshotLag() {
+    int lag =
+        confParser
+            .intConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_MAX_SNAPSHOT_LAG)
+            .defaultValue(SparkSQLProperties.CADENCE_STATS_MAX_SNAPSHOT_LAG_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        lag >= 0, "%s must be non-negative", SparkSQLProperties.CADENCE_STATS_MAX_SNAPSHOT_LAG);
+    return lag;
+  }
 }

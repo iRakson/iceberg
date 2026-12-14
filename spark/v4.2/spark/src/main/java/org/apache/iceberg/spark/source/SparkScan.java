@@ -21,24 +21,18 @@ package org.apache.iceberg.spark.source;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
-import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.ScanTask;
 import org.apache.iceberg.ScanTaskGroup;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
-import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.metrics.ScanReport;
-import org.apache.iceberg.relocated.com.google.common.base.Strings;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
-import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.spark.Spark3Util;
 import org.apache.iceberg.spark.SparkReadConf;
 import org.apache.iceberg.spark.SparkSchemaUtil;
@@ -81,7 +75,6 @@ import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.TableScanUtil;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.SparkSession;
-import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
@@ -98,7 +91,6 @@ import org.slf4j.LoggerFactory;
 
 abstract class SparkScan implements Scan, SupportsReportStatistics {
   private static final Logger LOG = LoggerFactory.getLogger(SparkScan.class);
-  private static final String NDV_KEY = "ndv";
 
   private final JavaSparkContext sparkContext;
   private final Table table;
@@ -230,50 +222,7 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
       return new Stats(0L, 0L, Collections.emptyMap());
     }
 
-    boolean cboEnabled =
-        Boolean.parseBoolean(spark.conf().get(SQLConf.CBO_ENABLED().key(), "false"));
-    Map<NamedReference, ColumnStatistics> colStatsMap = Collections.emptyMap();
-    if (readConf.reportColumnStats() && cboEnabled) {
-      colStatsMap = Maps.newHashMap();
-      List<StatisticsFile> files = table.statisticsFiles();
-      Optional<StatisticsFile> file =
-          files.stream().filter(f -> f.snapshotId() == snapshot.snapshotId()).findFirst();
-      if (file.isPresent()) {
-        List<BlobMetadata> metadataList = file.get().blobMetadata();
-
-        Map<Integer, List<BlobMetadata>> groupedByField =
-            metadataList.stream()
-                .collect(
-                    Collectors.groupingBy(
-                        metadata -> metadata.fields().get(0), Collectors.toList()));
-
-        for (Map.Entry<Integer, List<BlobMetadata>> entry : groupedByField.entrySet()) {
-          String colName = table.schema().findColumnName(entry.getKey());
-          NamedReference ref = FieldReference.column(colName);
-          Long ndv = null;
-
-          for (BlobMetadata blobMetadata : entry.getValue()) {
-            if (blobMetadata
-                .type()
-                .equals(org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1)) {
-              String ndvStr = blobMetadata.properties().get(NDV_KEY);
-              if (!Strings.isNullOrEmpty(ndvStr)) {
-                ndv = Long.parseLong(ndvStr);
-              } else {
-                LOG.debug("{} is not set in BlobMetadata for column {}", NDV_KEY, colName);
-              }
-            } else {
-              LOG.debug("Blob type {} is not supported yet", blobMetadata.type());
-            }
-          }
-          ColumnStatistics colStats =
-              new SparkColumnStatistics(ndv, null, null, null, null, null, null);
-
-          colStatsMap.put(ref, colStats);
-        }
-      }
-    }
-
+    long rowsCount;
     // estimate stats using snapshot summary only for partitioned tables
     // (metadata tables are unpartitioned)
     if (!table.spec().isUnpartitioned() && filters.isEmpty()) {
@@ -281,14 +230,26 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
           "Using snapshot {} metadata to estimate statistics for table {}",
           snapshot.snapshotId(),
           table.name());
-      long totalRecords = totalRecords(snapshot);
-      return new Stats(
-          SparkSchemaUtil.estimateSize(readSchema(), totalRecords), totalRecords, colStatsMap);
+      rowsCount = totalRecords(snapshot);
+    } else {
+      rowsCount = taskGroups().stream().mapToLong(ScanTaskGroup::estimatedRowsCount).sum();
     }
 
-    long rowsCount = taskGroups().stream().mapToLong(ScanTaskGroup::estimatedRowsCount).sum();
+    Map<NamedReference, ColumnStatistics> colStatsMap = Collections.emptyMap();
+    if (readConf.reportColumnStats() && statsPlanningEnabled()) {
+      colStatsMap =
+          CadenceStatsServing.columnStats(
+              table, snapshot, projection(), rowsCount, readConf.cadenceStatsMaxSnapshotLag());
+    }
+
     long sizeInBytes = SparkSchemaUtil.estimateSize(readSchema(), rowsCount);
     return new Stats(sizeInBytes, rowsCount, colStatsMap);
+  }
+
+  // Column statistics are used by the CBO and, with plan stats on, by size-only planning.
+  private boolean statsPlanningEnabled() {
+    return Boolean.parseBoolean(spark.conf().get(SQLConf.CBO_ENABLED().key(), "false"))
+        || Boolean.parseBoolean(spark.conf().get(SQLConf.PLAN_STATS_ENABLED().key(), "false"));
   }
 
   private long totalRecords(Snapshot snapshot) {

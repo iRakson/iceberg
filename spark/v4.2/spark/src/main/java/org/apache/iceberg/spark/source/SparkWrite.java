@@ -32,6 +32,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.IcebergBuild;
 import org.apache.iceberg.IsolationLevel;
 import org.apache.iceberg.OverwriteFiles;
 import org.apache.iceberg.PartitionKey;
@@ -216,6 +217,10 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   // the writer factory works for both batch and streaming
   private WriterFactory createWriterFactory() {
+    return createWriterFactory(null);
+  }
+
+  private WriterFactory createWriterFactory(CadenceWriteSpec cadenceSpec) {
     // broadcast the table metadata as the writer factory will be sent to executors
     Broadcast<Table> tableBroadcast =
         sparkContext.broadcast(SerializableTableWithSize.copyOf(table));
@@ -230,7 +235,44 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         dsSchema,
         useFanoutWriter,
         writeProperties,
-        sortOrderId);
+        sortOrderId,
+        cadenceSpec);
+  }
+
+  /**
+   * What to collect Cadence statistics on for a write that replaces or appends to the whole table's
+   * content, or null to collect none: Cadence is off, the write is staged for write-audit-publish,
+   * or no column is eligible.
+   */
+  private CadenceWriteSpec cadenceSpec() {
+    if (!writeConf.cadenceStatsEnabled() || (wapEnabled && wapId != null)) {
+      return null;
+    }
+
+    CadenceWriteSpec spec =
+        CadenceWriteSpec.of(
+            writeSchema,
+            dsSchema,
+            writeConf.cadenceStatsColumns(),
+            writeConf.cadenceStatsMaxColumns(),
+            writeConf.cadenceStatsNdvLgK(),
+            writeConf.cadenceStatsMaxTaskSketchBytes());
+    return spec.size() > 0 ? spec : null;
+  }
+
+  /** Prepares a commit with Cadence statistics, if the write's tasks collected them. */
+  private CadenceCommit cadenceCommit(WriterCommitMessage[] messages, String writeOp) {
+    if (!writeConf.cadenceStatsEnabled() || (wapEnabled && wapId != null)) {
+      return null;
+    }
+
+    String createdBy =
+        String.format(
+            "Iceberg %s Spark %s (Cadence)",
+            IcebergBuild.fullVersion(), sparkContext.sc().version());
+    return CadenceCommit.prepare(
+            table, messages, writeOp, branch, writeConf.cadenceStatsNdvLgK(), createdBy)
+        .orElse(null);
   }
 
   private void commitOperation(SnapshotUpdate<?> operation, String description) {
@@ -239,6 +281,14 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   private void commitOperation(
       SnapshotUpdate<?> operation, String description, WriteSummary summary) {
+    commitOperation(operation, description, summary, null);
+  }
+
+  private void commitOperation(
+      SnapshotUpdate<?> operation,
+      String description,
+      WriteSummary summary,
+      CadenceCommit cadence) {
     LOG.info("Committing {} to table {}", description, table);
     if (applicationId != null) {
       operation.set("spark.app.id", applicationId);
@@ -275,7 +325,11 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
     try {
       long start = System.currentTimeMillis();
-      operation.commit(); // abort is automatically called if this fails
+      if (cadence != null) {
+        cadence.commit(operation); // abort is automatically called if this fails
+      } else {
+        operation.commit(); // abort is automatically called if this fails
+      }
       long duration = System.currentTimeMillis() - start;
       LOG.info("Committed in {} ms", duration);
     } catch (Exception e) {
@@ -318,7 +372,22 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
   private abstract class BaseBatchWrite implements BatchWrite {
     @Override
     public DataWriterFactory createBatchWriterFactory(PhysicalWriteInfo info) {
-      return createWriterFactory();
+      CadenceWriteSpec spec = collectsCadenceStats() ? cadenceSpec() : null;
+      if (spec != null) {
+        spec =
+            spec.withJobSketchBudget(
+                writeConf.cadenceStatsMaxJobSketchBytes(), info.numPartitions());
+      }
+
+      return createWriterFactory(spec);
+    }
+
+    /**
+     * Whether the write's rows are the table's whole new content or are appended to it, so that
+     * statistics of the written rows give the table's statistics.
+     */
+    protected boolean collectsCadenceStats() {
+      return false;
     }
 
     @Override
@@ -339,13 +408,19 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   private class BatchAppend extends BaseBatchWrite {
     @Override
+    protected boolean collectsCadenceStats() {
+      return true;
+    }
+
+    @Override
     public void commit(WriterCommitMessage[] messages) {
       commit(messages, null);
     }
 
     @Override
     public void commit(WriterCommitMessage[] messages, WriteSummary summary) {
-      AppendFiles append = table.newAppend();
+      CadenceCommit cadence = cadenceCommit(messages, CadenceStatsFiles.APPEND);
+      AppendFiles append = cadence != null ? cadence.table().newAppend() : table.newAppend();
 
       int numFiles = 0;
       for (DataFile file : files(messages)) {
@@ -354,11 +429,20 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       }
 
       commitOperation(
-          append, String.format(Locale.ROOT, "append with %d new data files", numFiles), summary);
+          append,
+          String.format(Locale.ROOT, "append with %d new data files", numFiles),
+          summary,
+          cadence);
     }
   }
 
   private class DynamicOverwrite extends BaseBatchWrite {
+    // On a table that has only ever been unpartitioned, replacing partitions replaces the table.
+    @Override
+    protected boolean collectsCadenceStats() {
+      return table.specs().size() == 1 && table.spec().isUnpartitioned();
+    }
+
     @Override
     public void commit(WriterCommitMessage[] messages) {
       DataFileSet files = files(messages);
@@ -368,7 +452,10 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         return;
       }
 
-      ReplacePartitions dynamicOverwrite = table.newReplacePartitions();
+      CadenceCommit cadence =
+          collectsCadenceStats() ? cadenceCommit(messages, CadenceStatsFiles.OVERWRITE) : null;
+      ReplacePartitions dynamicOverwrite =
+          cadence != null ? cadence.table().newReplacePartitions() : table.newReplacePartitions();
       IsolationLevel isolationLevel = writeConf.isolationLevel();
       Long validateFromSnapshotId = writeConf.validateFromSnapshotId();
 
@@ -392,7 +479,9 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       commitOperation(
           dynamicOverwrite,
           String.format(
-              Locale.ROOT, "dynamic partition overwrite with %d new data files", numFiles));
+              Locale.ROOT, "dynamic partition overwrite with %d new data files", numFiles),
+          null,
+          cadence);
     }
   }
 
@@ -403,9 +492,18 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       this.overwriteExpr = overwriteExpr;
     }
 
+    // Only an overwrite of every row replaces the table's content.
+    @Override
+    protected boolean collectsCadenceStats() {
+      return overwriteExpr == Expressions.alwaysTrue();
+    }
+
     @Override
     public void commit(WriterCommitMessage[] messages) {
-      OverwriteFiles overwriteFiles = table.newOverwrite();
+      CadenceCommit cadence =
+          collectsCadenceStats() ? cadenceCommit(messages, CadenceStatsFiles.OVERWRITE) : null;
+      OverwriteFiles overwriteFiles =
+          cadence != null ? cadence.table().newOverwrite() : table.newOverwrite();
       overwriteFiles.overwriteByRowFilter(overwriteExpr);
 
       int numFiles = 0;
@@ -434,7 +532,7 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
               "overwrite by filter %s with %d new data files",
               overwriteExpr,
               numFiles);
-      commitOperation(overwriteFiles, commitMsg);
+      commitOperation(overwriteFiles, commitMsg, null, cadence);
     }
   }
 
@@ -688,9 +786,20 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   public static class TaskCommit implements WriterCommitMessage {
     private final DataFile[] taskFiles;
+    private final CadenceTableStats cadenceStats;
 
     TaskCommit(DataFile[] taskFiles) {
+      this(taskFiles, null);
+    }
+
+    TaskCommit(DataFile[] taskFiles, CadenceTableStats cadenceStats) {
       this.taskFiles = taskFiles;
+      this.cadenceStats = cadenceStats;
+    }
+
+    /** The task's Cadence statistics, or null if the write did not collect any. */
+    CadenceTableStats cadenceStats() {
+      return cadenceStats;
     }
 
     // Reports bytesWritten and recordsWritten to the Spark output metrics.
@@ -727,6 +836,7 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
     private final String queryId;
     private final Map<String, String> writeProperties;
     private final int sortOrderId;
+    private final CadenceWriteSpec cadenceSpec;
 
     protected WriterFactory(
         Broadcast<Table> tableBroadcast,
@@ -738,7 +848,8 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         StructType dsSchema,
         boolean useFanoutWriter,
         Map<String, String> writeProperties,
-        int sortOrderId) {
+        int sortOrderId,
+        CadenceWriteSpec cadenceSpec) {
       this.tableBroadcast = tableBroadcast;
       this.format = format;
       this.outputSpecId = outputSpecId;
@@ -749,6 +860,7 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       this.queryId = queryId;
       this.writeProperties = writeProperties;
       this.sortOrderId = sortOrderId;
+      this.cadenceSpec = cadenceSpec;
     }
 
     @Override
@@ -777,10 +889,12 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
               .build();
 
       Function<InternalRow, InternalRow> rowLineageExtractor = new ExtractRowLineage(writeSchema);
+      CadenceStatsCollector cadence =
+          cadenceSpec != null ? new CadenceStatsCollector(cadenceSpec) : null;
 
       if (spec.isUnpartitioned()) {
         return new UnpartitionedDataWriter(
-            writerFactory, fileFactory, io, spec, targetFileSize, rowLineageExtractor);
+            writerFactory, fileFactory, io, spec, targetFileSize, rowLineageExtractor, cadence);
 
       } else {
         return new PartitionedDataWriter(
@@ -792,7 +906,8 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
             dsSchema,
             targetFileSize,
             useFanoutWriter,
-            rowLineageExtractor);
+            rowLineageExtractor,
+            cadence);
       }
     }
   }
@@ -807,8 +922,9 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         FileIO io,
         PartitionSpec spec,
         long targetFileSize,
-        Function<InternalRow, InternalRow> rowLineageExtractor) {
-      super(rowLineageExtractor);
+        Function<InternalRow, InternalRow> rowLineageExtractor,
+        CadenceStatsCollector cadence) {
+      super(rowLineageExtractor, cadence);
       this.delegate =
           new RollingDataWriter<>(writerFactory, fileFactory, io, targetFileSize, spec, null);
       this.io = io;
@@ -821,6 +937,7 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
     @Override
     public void write(InternalRow meta, InternalRow record) throws IOException {
+      collectStats(record);
       delegate.write(decorateWithRowLineage(meta, record));
     }
 
@@ -829,7 +946,8 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       close();
 
       DataWriteResult result = delegate.result();
-      TaskCommit taskCommit = new TaskCommit(result.dataFiles().toArray(new DataFile[0]));
+      TaskCommit taskCommit =
+          new TaskCommit(result.dataFiles().toArray(new DataFile[0]), cadenceStats());
       taskCommit.reportOutputMetrics();
       return taskCommit;
     }
@@ -864,8 +982,9 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         StructType dataSparkType,
         long targetFileSize,
         boolean fanoutEnabled,
-        Function<InternalRow, InternalRow> rowLineageExtractor) {
-      super(rowLineageExtractor);
+        Function<InternalRow, InternalRow> rowLineageExtractor,
+        CadenceStatsCollector cadence) {
+      super(rowLineageExtractor, cadence);
       if (fanoutEnabled) {
         this.delegate = new FanoutDataWriter<>(writerFactory, fileFactory, io, targetFileSize);
       } else {
@@ -884,6 +1003,7 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
     @Override
     public void write(InternalRow meta, InternalRow record) throws IOException {
+      collectStats(record);
       partitionKey.partition(internalRowWrapper.wrap(record));
       delegate.write(decorateWithRowLineage(meta, record), spec, partitionKey);
     }
@@ -893,7 +1013,8 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       close();
 
       DataWriteResult result = delegate.result();
-      TaskCommit taskCommit = new TaskCommit(result.dataFiles().toArray(new DataFile[0]));
+      TaskCommit taskCommit =
+          new TaskCommit(result.dataFiles().toArray(new DataFile[0]), cadenceStats());
       taskCommit.reportOutputMetrics();
       return taskCommit;
     }
@@ -914,11 +1035,24 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   private abstract static class DataWriterWithLineage<T> implements DataWriter<T> {
     private final Function<InternalRow, InternalRow> rowLineageExtractor;
+    private final CadenceStatsCollector cadence;
 
-    DataWriterWithLineage(Function<InternalRow, InternalRow> rowLineageExtractor) {
+    DataWriterWithLineage(
+        Function<InternalRow, InternalRow> rowLineageExtractor, CadenceStatsCollector cadence) {
       Preconditions.checkArgument(
           rowLineageExtractor != null, "Row lineage extractor cannot be null");
       this.rowLineageExtractor = rowLineageExtractor;
+      this.cadence = cadence;
+    }
+
+    protected void collectStats(InternalRow record) {
+      if (cadence != null) {
+        cadence.update(record);
+      }
+    }
+
+    protected CadenceTableStats cadenceStats() {
+      return cadence != null ? cadence.result() : null;
     }
 
     protected InternalRow decorateWithRowLineage(InternalRow meta, InternalRow record) {

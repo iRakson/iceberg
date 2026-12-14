@@ -37,8 +37,11 @@ import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.PARQUET_VARIANT_BUFFER_SIZE;
 import static org.apache.spark.sql.connector.write.RowLevelOperation.Command.DELETE;
 
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.DistributionMode;
 import org.apache.iceberg.FileFormat;
@@ -53,6 +56,7 @@ import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTest
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.util.PropertyUtil;
+import org.apache.spark.network.util.JavaUtils;
 import org.apache.spark.sql.RuntimeConfig;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command;
@@ -751,5 +755,74 @@ public class SparkWriteConf {
         .tableProperty(TableProperties.PARQUET_VARIANT_BUFFER_SIZE)
         .defaultValue(TableProperties.PARQUET_VARIANT_BUFFER_SIZE_DEFAULT)
         .parse();
+  }
+
+  public boolean cadenceStatsEnabled() {
+    return confParser
+        .booleanConf()
+        .sessionConf(SparkSQLProperties.CADENCE_STATS_ENABLED)
+        .defaultValue(SparkSQLProperties.CADENCE_STATS_ENABLED_DEFAULT)
+        .parse();
+  }
+
+  /** Lower-case names of the columns to collect statistics on; empty for any column. */
+  public Set<String> cadenceStatsColumns() {
+    String columns =
+        confParser
+            .stringConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_COLUMNS)
+            .defaultValue("")
+            .parse();
+    return Arrays.stream(columns.split(","))
+        .map(String::trim)
+        .filter(name -> !name.isEmpty())
+        .map(name -> name.toLowerCase(Locale.ROOT))
+        .collect(Collectors.toSet());
+  }
+
+  public int cadenceStatsMaxColumns() {
+    int maxColumns =
+        confParser
+            .intConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_MAX_COLUMNS)
+            .defaultValue(SparkSQLProperties.CADENCE_STATS_MAX_COLUMNS_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        maxColumns >= 0, "%s must be non-negative", SparkSQLProperties.CADENCE_STATS_MAX_COLUMNS);
+    return maxColumns;
+  }
+
+  public int cadenceStatsNdvLgK() {
+    int lgK =
+        confParser
+            .intConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_NDV_LG_K)
+            .defaultValue(SparkSQLProperties.CADENCE_STATS_NDV_LG_K_DEFAULT)
+            .parse();
+    Preconditions.checkArgument(
+        lgK >= 4 && lgK <= 26,
+        "%s must be between 4 and 26",
+        SparkSQLProperties.CADENCE_STATS_NDV_LG_K);
+    return lgK;
+  }
+
+  public long cadenceStatsMaxTaskSketchBytes() {
+    String size =
+        confParser
+            .stringConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_MAX_TASK_SKETCH_BYTES)
+            .defaultValue(SparkSQLProperties.CADENCE_STATS_MAX_TASK_SKETCH_BYTES_DEFAULT)
+            .parse();
+    return JavaUtils.byteStringAsBytes(size);
+  }
+
+  public long cadenceStatsMaxJobSketchBytes() {
+    String size =
+        confParser
+            .stringConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_MAX_JOB_SKETCH_BYTES)
+            .defaultValue(SparkSQLProperties.CADENCE_STATS_MAX_JOB_SKETCH_BYTES_DEFAULT)
+            .parse();
+    return JavaUtils.byteStringAsBytes(size);
   }
 }

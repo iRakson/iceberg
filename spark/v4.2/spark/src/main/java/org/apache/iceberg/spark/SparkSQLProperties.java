@@ -167,4 +167,37 @@ public class SparkSQLProperties {
       "spark.sql.iceberg.runtime-filter.file-metrics.row-group-filtering.enabled";
   public static final boolean RUNTIME_FILTER_FILE_METRICS_ROW_GROUP_FILTERING_ENABLED_DEFAULT =
       true;
+
+  // Cadence: write-time table statistics. These keys are shared with Spark's Cadence for V1
+  // tables, so one switch turns statistics collection on for every table type.
+  public static final String CADENCE_STATS_ENABLED = "spark.sql.cadence.enabled";
+  public static final boolean CADENCE_STATS_ENABLED_DEFAULT = false;
+
+  // Comma-separated column names to collect statistics on; empty means the first max-columns
+  // supported columns
+  public static final String CADENCE_STATS_COLUMNS = "spark.sql.cadence.writeStats.columns";
+
+  public static final String CADENCE_STATS_MAX_COLUMNS = "spark.sql.cadence.writeStats.maxColumns";
+  public static final int CADENCE_STATS_MAX_COLUMNS_DEFAULT = 32;
+
+  // log2 of the theta sketches' nominal entries
+  public static final String CADENCE_STATS_NDV_LG_K = "spark.sql.cadence.writeStats.ndv.lgK";
+  public static final int CADENCE_STATS_NDV_LG_K_DEFAULT = 12;
+
+  // Upper bound on one write task's sketch bytes (a size string such as 256k)
+  public static final String CADENCE_STATS_MAX_TASK_SKETCH_BYTES =
+      "spark.sql.cadence.writeStats.maxTaskSketchBytes";
+  public static final String CADENCE_STATS_MAX_TASK_SKETCH_BYTES_DEFAULT = "256k";
+
+  // Upper bound on the sketch bytes of all of a write's tasks together; each task may use this
+  // divided by the number of tasks, if that is more than the per-task bound
+  public static final String CADENCE_STATS_MAX_JOB_SKETCH_BYTES =
+      "spark.sql.cadence.writeStats.maxJobSketchBytes";
+  public static final String CADENCE_STATS_MAX_JOB_SKETCH_BYTES_DEFAULT = "128m";
+
+  // How many snapshots without statistics (appends and compactions only) a scan may look back
+  // through to an ancestor's statistics
+  public static final String CADENCE_STATS_MAX_SNAPSHOT_LAG =
+      "spark.sql.iceberg.cadence.stats.max-snapshot-lag";
+  public static final int CADENCE_STATS_MAX_SNAPSHOT_LAG_DEFAULT = 10;
 }
