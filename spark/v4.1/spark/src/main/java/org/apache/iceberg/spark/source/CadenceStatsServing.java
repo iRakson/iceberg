@@ -106,6 +106,14 @@ final class CadenceStatsServing {
       String name = table.schema().findColumnName(field.fieldId());
       if ((ndv != null || counts != null) && name != null) {
         Long distinct = ndv != null ? Math.min(ndv, scanRows) : null;
+        // theta sketches skip empty strings and binaries: a column with non-null values has at
+        // least one distinct value (Spark's filter estimation divides by the distinct count)
+        if (distinct != null && distinct == 0 && scanRows > 0) {
+          if (counts != null && counts.nonNullCount() > 0) {
+            distinct = 1L;
+          }
+        }
+
         result.put(
             FieldReference.column(name),
             counts != null
