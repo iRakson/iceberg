@@ -264,8 +264,11 @@ abstract class SparkRuntimeFilterableScan extends SparkPartitioningAwareScan<Par
     Set<Integer> fieldIds = Sets.newLinkedHashSet();
 
     for (Types.NestedField field : projection.columns()) {
+      // a file written before a column with an initial default was added has no metrics for it,
+      // but its rows read as the default: file and row group metrics cannot rule such files out
       if (MetadataColumns.isMetadataColumn(field.fieldId())
-          || !FILE_METRICS_FILTERABLE_TYPES.contains(field.type().typeId())) {
+          || !FILE_METRICS_FILTERABLE_TYPES.contains(field.type().typeId())
+          || field.initialDefault() != null) {
         continue;
       }
 
