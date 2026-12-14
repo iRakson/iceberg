@@ -249,15 +249,21 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
       return null;
     }
 
-    CadenceWriteSpec spec =
-        CadenceWriteSpec.of(
-            writeSchema,
-            dsSchema,
-            writeConf.cadenceStatsColumns(),
-            writeConf.cadenceStatsMaxColumns(),
-            writeConf.cadenceStatsNdvLgK(),
-            writeConf.cadenceStatsMaxTaskSketchBytes());
-    return spec.size() > 0 ? spec : null;
+    try {
+      CadenceWriteSpec spec =
+          CadenceWriteSpec.of(
+              writeSchema,
+              dsSchema,
+              writeConf.cadenceStatsColumns(),
+              writeConf.cadenceStatsMaxColumns(),
+              writeConf.cadenceStatsNdvLgK(),
+              writeConf.cadenceStatsMaxTaskSketchBytes());
+      return spec.size() > 0 ? spec : null;
+    } catch (RuntimeException e) {
+      // statistics are best effort: an invalid statistics setting must not fail the write
+      LOG.warn("Writing {} without Cadence statistics: invalid configuration", table.name(), e);
+      return null;
+    }
   }
 
   /** Prepares a commit with Cadence statistics, if the write's tasks collected them. */
