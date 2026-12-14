@@ -155,7 +155,8 @@ final class CadenceStatsServing {
   }
 
   private static long scale(long count, long statsRows, long scanRows) {
-    if (statsRows <= 0 || statsRows == scanRows) {
+    // Long.MAX_VALUE: the scan's row count is unknown
+    if (statsRows <= 0 || statsRows == scanRows || scanRows == Long.MAX_VALUE) {
       return count;
     }
 
