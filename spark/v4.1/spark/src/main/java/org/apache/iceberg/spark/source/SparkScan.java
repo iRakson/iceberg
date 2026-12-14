@@ -237,9 +237,19 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
 
     Map<NamedReference, ColumnStatistics> colStatsMap = Collections.emptyMap();
     if (readConf.reportColumnStats() && statsPlanningEnabled()) {
-      colStatsMap =
-          CadenceStatsServing.columnStats(
-              table, snapshot, projection(), rowsCount, readConf.cadenceStatsMaxSnapshotLag());
+      try {
+        colStatsMap =
+            CadenceStatsServing.columnStats(
+                table, snapshot, projection(), rowsCount, readConf.cadenceStatsMaxSnapshotLag());
+      } catch (RuntimeException e) {
+        // statistics only help planning: a missing or unreadable statistics file must not fail
+        // the query
+        LOG.warn(
+            "Cannot read column statistics of table {} snapshot {}, planning without them",
+            table.name(),
+            snapshot.snapshotId(),
+            e);
+      }
     }
 
     long sizeInBytes = SparkSchemaUtil.estimateSize(readSchema(), rowsCount);
