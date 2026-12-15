@@ -177,6 +177,12 @@ public class SparkSQLProperties {
   // supported columns
   public static final String CADENCE_STATS_COLUMNS = "spark.sql.cadence.writeStats.columns";
 
+  // Comma-separated column groups to keep a distinct count and key sketch for, each written as
+  // column names joined by '+', such as a+b,c+d; a group applies to the tables that have all of
+  // its columns
+  public static final String CADENCE_STATS_COLUMN_GROUPS =
+      "spark.sql.cadence.writeStats.columnGroups";
+
   public static final String CADENCE_STATS_MAX_COLUMNS = "spark.sql.cadence.writeStats.maxColumns";
   public static final int CADENCE_STATS_MAX_COLUMNS_DEFAULT = 32;
 

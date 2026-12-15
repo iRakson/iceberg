@@ -21,6 +21,7 @@ package org.apache.iceberg.spark.source;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.iceberg.DataOperations;
@@ -28,6 +29,8 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.spark.SparkSchemaUtil;
 import org.apache.iceberg.types.Conversions;
@@ -56,13 +59,17 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Statistics describe the table; the scan may read fewer rows (pushed filters, pruned
  * partitions). Null counts are scaled to the scan's row count and NDV is capped by it.
+ *
+ * <p>For join estimation, the same statistics file also serves the distinct counts of its column
+ * groups and, on request, the theta sketch of a column or column group (see {@link Served}).
  */
 final class CadenceStatsServing {
   private static final Logger LOG = LoggerFactory.getLogger(CadenceStatsServing.class);
 
   private CadenceStatsServing() {}
 
-  static Map<NamedReference, ColumnStatistics> columnStats(
+  /** What a scan of {@code snapshot} is served; {@link Served#NONE} if there are no statistics. */
+  static Served serve(
       Table table, Snapshot snapshot, Schema readSchema, long scanRows, int maxSnapshotLag) {
     boolean boundsValid = true;
     Snapshot current = snapshot;
@@ -77,20 +84,106 @@ final class CadenceStatsServing {
             lag);
         CadenceStatsFiles.Summary summary =
             CadenceStatsFiles.loadSummary(table, current, file.get());
-        return toSpark(table, readSchema, summary, scanRows, boundsValid);
+        return new Served(
+            toSpark(table, readSchema, summary, scanRows, boundsValid),
+            groupDistinctCounts(table, summary, scanRows),
+            table,
+            file.get());
       }
 
       String operation = current.operation();
       if (DataOperations.APPEND.equals(operation)) {
         boundsValid = false;
       } else if (!DataOperations.REPLACE.equals(operation)) {
-        return Collections.emptyMap();
+        return Served.NONE;
       }
 
       current = current.parentId() != null ? table.snapshot(current.parentId()) : null;
     }
 
-    return Collections.emptyMap();
+    return Served.NONE;
+  }
+
+  /**
+   * The statistics served to one scan: column statistics, the distinct counts of column groups, and
+   * the theta sketches behind both, which are read from the statistics file only when asked for.
+   */
+  static final class Served {
+    static final Served NONE =
+        new Served(Collections.emptyMap(), Collections.emptyMap(), null, null);
+
+    private final Map<NamedReference, ColumnStatistics> columnStats;
+    private final Map<List<String>, Long> groupDistinctCounts;
+    private final Table table;
+    private final StatisticsFile file;
+
+    private Served(
+        Map<NamedReference, ColumnStatistics> columnStats,
+        Map<List<String>, Long> groupDistinctCounts,
+        Table table,
+        StatisticsFile file) {
+      this.columnStats = columnStats;
+      this.groupDistinctCounts = Collections.unmodifiableMap(groupDistinctCounts);
+      this.table = table;
+      this.file = file;
+    }
+
+    Map<NamedReference, ColumnStatistics> columnStats() {
+      return columnStats;
+    }
+
+    /** Distinct value tuples of each column group, by the group's column names in its order. */
+    Map<List<String>, Long> groupDistinctCounts() {
+      return groupDistinctCounts;
+    }
+
+    /**
+     * The compact theta sketch of a top-level column (one name) or of the column group with exactly
+     * these columns in this order, matching names case-insensitively; null if there is none. Reads
+     * the statistics file.
+     */
+    byte[] keySketch(List<String> columnNames) {
+      if (file == null || columnNames.isEmpty()) {
+        return null;
+      }
+
+      List<Integer> fieldIds = Lists.newArrayList();
+      for (String name : columnNames) {
+        Types.NestedField field =
+            name == null ? null : table.schema().caseInsensitiveFindField(name);
+        // a nested field's dotted name is not a top-level column
+        if (field == null || table.schema().asStruct().field(field.fieldId()) == null) {
+          return null;
+        }
+
+        fieldIds.add(field.fieldId());
+      }
+
+      return CadenceStatsFiles.loadSketch(table, file, fieldIds);
+    }
+  }
+
+  private static Map<List<String>, Long> groupDistinctCounts(
+      Table table, CadenceStatsFiles.Summary summary, long scanRows) {
+    Map<List<String>, Long> result = Maps.newHashMap();
+    summary
+        .groupNdvs()
+        .forEach(
+            (fieldIds, ndv) -> {
+              ImmutableList.Builder<String> names = ImmutableList.builder();
+              for (int fieldId : fieldIds) {
+                Types.NestedField field = table.schema().asStruct().field(fieldId);
+                if (field == null) {
+                  // a column of the group was dropped
+                  return;
+                }
+
+                names.add(field.name());
+              }
+
+              result.put(names.build(), Math.min(ndv, scanRows));
+            });
+    return result;
   }
 
   private static Map<NamedReference, ColumnStatistics> toSpark(

@@ -65,17 +65,24 @@ import org.apache.iceberg.util.PropertyUtil;
  *       the standard NDV blob, readable by any engine that reads Iceberg statistics;
  *   <li>one {@value #CADENCE_BLOB_TYPE} blob: per column counts, lengths and bounds as JSON, and as
  *       properties the row count, the operation that produced the statistics and, for an append,
- *       the snapshot whose statistics it was merged onto.
+ *       the snapshot whose statistics it was merged onto;
+ *   <li>one {@value #GROUP_BLOB_TYPE} blob per column group, with the {@code ndv} property: a theta
+ *       sketch of the group's value tuples, its fields being the group's field ids in the group's
+ *       order. Not the standard theta type: readers of that type (Iceberg's own Spark scans among
+ *       them) take a blob's first field as the column it counts, and would report the group's
+ *       distinct count as that column's.
  * </ul>
  *
  * <p>A file is valid for its snapshot only if its lineage still holds (see {@link #isValid}): an
  * Iceberg commit that is retried after a concurrent commit keeps its snapshot id but gets a new
  * parent, and statistics merged onto the old parent then miss the concurrent commit's rows. Files
  * without a Cadence blob (written by {@code compute_table_stats} or another engine) are trusted as
- * computed for their snapshot.
+ * computed for their snapshot. Column group blobs are only read from files with a Cadence blob, so
+ * the same check covers them.
  */
 final class CadenceStatsFiles {
   static final String CADENCE_BLOB_TYPE = "odp-cadence-column-stats-v1";
+  static final String GROUP_BLOB_TYPE = "odp-cadence-column-group-theta-v1";
   static final String NDV_PROPERTY = "ndv";
   static final String ROW_COUNT_PROPERTY = "row-count";
   static final String WRITE_OP_PROPERTY = "write-op";
@@ -87,6 +94,14 @@ final class CadenceStatsFiles {
   // Statistics files are immutable, so what was read from one can be kept.
   private static final Cache<String, Summary> SUMMARIES =
       Caffeine.newBuilder().maximumSize(256).build();
+
+  // Sketches that planning asked for, by file and blob: every query planned against a snapshot
+  // asks for the same few.
+  private static final Cache<String, byte[]> SKETCHES =
+      Caffeine.newBuilder()
+          .maximumWeight(64L * 1024 * 1024)
+          .weigher((String key, byte[] sketch) -> key.length() + sketch.length)
+          .build();
 
   private CadenceStatsFiles() {}
 
@@ -164,11 +179,17 @@ final class CadenceStatsFiles {
     private final long rowCount;
     private final Map<Integer, Long> ndvs;
     private final Map<Integer, CadenceColumnStats> counts;
+    private final Map<List<Integer>, Long> groupNdvs;
 
-    Summary(long rowCount, Map<Integer, Long> ndvs, Map<Integer, CadenceColumnStats> counts) {
+    Summary(
+        long rowCount,
+        Map<Integer, Long> ndvs,
+        Map<Integer, CadenceColumnStats> counts,
+        Map<List<Integer>, Long> groupNdvs) {
       this.rowCount = rowCount;
       this.ndvs = ImmutableMap.copyOf(ndvs);
       this.counts = ImmutableMap.copyOf(counts);
+      this.groupNdvs = ImmutableMap.copyOf(groupNdvs);
     }
 
     long rowCount() {
@@ -184,20 +205,52 @@ final class CadenceStatsFiles {
     Map<Integer, CadenceColumnStats> counts() {
       return counts;
     }
+
+    /** Distinct value tuples of each column group, by the group's field ids in its order. */
+    Map<List<Integer>, Long> groupNdvs() {
+      return groupNdvs;
+    }
+  }
+
+  /**
+   * The compact theta sketch of a column (one field id) or a column group (its field ids in its
+   * order) from a statistics file, or null if the file has none. Reads the blob on first use.
+   */
+  static byte[] loadSketch(Table table, StatisticsFile file, List<Integer> fieldIds) {
+    boolean hasCadenceBlob = cadenceBlob(file).isPresent();
+    Optional<BlobMetadata> wanted =
+        file.blobMetadata().stream()
+            .filter(blob -> blob.fields().equals(fieldIds))
+            .filter(blob -> isThetaBlob(blob) || (hasCadenceBlob && isGroupBlob(blob)))
+            .findFirst();
+    if (wanted.isEmpty()) {
+      return null;
+    }
+
+    return SKETCHES.get(
+        cacheKey(file) + "|" + fieldIds,
+        key -> {
+          List<Pair<BlobMetadata, ByteBuffer>> blobs =
+              readBlobs(table, file, ImmutableList.of(wanted.get()));
+          return blobs.isEmpty() ? null : toBytes(blobs.get(0).second());
+        });
   }
 
   private static Summary readSummary(Table table, Snapshot snapshot, StatisticsFile file) {
     Map<Integer, Long> ndvs = Maps.newHashMap();
     Map<Integer, CadenceColumnStats> counts = Maps.newHashMap();
+    Map<List<Integer>, Long> groupNdvs = Maps.newHashMap();
     long rowCount = totalRecords(snapshot);
+    Optional<BlobMetadata> cadence = cadenceBlob(file);
     for (BlobMetadata blob : file.blobMetadata()) {
       String ndv = blob.properties().get(NDV_PROPERTY);
       if (isThetaBlob(blob) && ndv != null) {
         ndvs.put(blob.fields().get(0), Long.parseLong(ndv));
+      } else if (cadence.isPresent() && isGroupBlob(blob) && ndv != null) {
+        groupNdvs.put(ImmutableList.copyOf(blob.fields()), Long.parseLong(ndv));
       }
     }
 
-    Optional<BlobMetadata> cadence = cadenceBlob(file);
     if (cadence.isPresent()) {
       rowCount = Long.parseLong(cadence.get().properties().get(ROW_COUNT_PROPERTY));
       for (Pair<BlobMetadata, ByteBuffer> blob :
@@ -207,17 +260,19 @@ final class CadenceStatsFiles {
       }
     }
 
-    return new Summary(Math.max(rowCount, 0L), ndvs, counts);
+    return new Summary(Math.max(rowCount, 0L), ndvs, counts, groupNdvs);
   }
 
   private static CadenceTableStats readForMerge(
       Table table, Snapshot snapshot, StatisticsFile file) {
     Map<Integer, byte[]> sketches = Maps.newHashMap();
     Map<Integer, CadenceColumnStats> counted = Maps.newHashMap();
+    Map<List<Integer>, byte[]> groups = Maps.newHashMap();
     long rowCount = totalRecords(snapshot);
+    boolean hasCadenceBlob = cadenceBlob(file).isPresent();
     List<BlobMetadata> toRead = Lists.newArrayList();
     for (BlobMetadata blob : file.blobMetadata()) {
-      if (isThetaBlob(blob)) {
+      if (isThetaBlob(blob) || (hasCadenceBlob && isGroupBlob(blob))) {
         toRead.add(blob);
       } else if (CADENCE_BLOB_TYPE.equals(blob.type())) {
         toRead.add(blob);
@@ -229,6 +284,8 @@ final class CadenceStatsFiles {
       byte[] payload = toBytes(blob.second());
       if (isThetaBlob(blob.first())) {
         sketches.put(blob.first().fields().get(0), payload);
+      } else if (isGroupBlob(blob.first())) {
+        groups.put(ImmutableList.copyOf(blob.first().fields()), payload);
       } else {
         parseCounts(new String(payload, StandardCharsets.UTF_8))
             .forEach(column -> counted.put(column.fieldId(), column));
@@ -239,7 +296,11 @@ final class CadenceStatsFiles {
     counted.forEach((id, column) -> columns.put(id, column.withSketch(sketches.get(id))));
     sketches.forEach(
         (id, sketch) -> columns.putIfAbsent(id, CadenceColumnStats.sketchOnly(id, sketch)));
-    return new CadenceTableStats(Math.max(rowCount, 0L), columns);
+    return new CadenceTableStats(Math.max(rowCount, 0L), columns, groups);
+  }
+
+  private static boolean isGroupBlob(BlobMetadata blob) {
+    return GROUP_BLOB_TYPE.equals(blob.type()) && blob.fields().size() > 1;
   }
 
   private static boolean isThetaBlob(BlobMetadata blob) {
@@ -303,7 +364,11 @@ final class CadenceStatsFiles {
         stats.columns().values().stream()
             .sorted(Comparator.comparingInt(CadenceColumnStats::fieldId))
             .collect(Collectors.toList());
-    if (columns.isEmpty()) {
+    List<List<Integer>> groups =
+        stats.groups().keySet().stream()
+            .sorted(Comparator.comparing(List<Integer>::toString))
+            .collect(Collectors.toList());
+    if (columns.isEmpty() && groups.isEmpty()) {
       return null;
     }
 
@@ -327,6 +392,20 @@ final class CadenceStatsFiles {
                   ImmutableMap.of(
                       NDV_PROPERTY, String.valueOf(CadenceStatsMerger.estimate(column.sketch())))));
         }
+      }
+
+      for (List<Integer> group : groups) {
+        byte[] sketch = stats.groups().get(group);
+        writer.add(
+            new Blob(
+                GROUP_BLOB_TYPE,
+                group,
+                snapshot.snapshotId(),
+                snapshot.sequenceNumber(),
+                ByteBuffer.wrap(sketch),
+                PuffinCompressionCodec.ZSTD,
+                ImmutableMap.of(
+                    NDV_PROPERTY, String.valueOf(CadenceStatsMerger.estimate(sketch)))));
       }
 
       writer.add(

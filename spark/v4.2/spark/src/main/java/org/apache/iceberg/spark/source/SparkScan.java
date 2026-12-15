@@ -75,14 +75,12 @@ import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.TableScanUtil;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.SparkSession;
-import org.apache.spark.sql.connector.expressions.NamedReference;
 import org.apache.spark.sql.connector.metric.CustomMetric;
 import org.apache.spark.sql.connector.metric.CustomTaskMetric;
 import org.apache.spark.sql.connector.read.Batch;
 import org.apache.spark.sql.connector.read.Scan;
 import org.apache.spark.sql.connector.read.Statistics;
 import org.apache.spark.sql.connector.read.SupportsReportStatistics;
-import org.apache.spark.sql.connector.read.colstats.ColumnStatistics;
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.StructType;
@@ -235,11 +233,11 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
       rowsCount = taskGroups().stream().mapToLong(ScanTaskGroup::estimatedRowsCount).sum();
     }
 
-    Map<NamedReference, ColumnStatistics> colStatsMap = Collections.emptyMap();
+    CadenceStatsServing.Served served = CadenceStatsServing.Served.NONE;
     if (readConf.reportColumnStats() && statsPlanningEnabled()) {
       try {
-        colStatsMap =
-            CadenceStatsServing.columnStats(
+        served =
+            CadenceStatsServing.serve(
                 table, snapshot, projection(), rowsCount, readConf.cadenceStatsMaxSnapshotLag());
       } catch (RuntimeException e) {
         // statistics only help planning: a missing or unreadable statistics file must not fail
@@ -253,7 +251,7 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
     }
 
     long sizeInBytes = SparkSchemaUtil.estimateSize(readSchema(), rowsCount);
-    return new Stats(sizeInBytes, rowsCount, colStatsMap);
+    return new Stats(sizeInBytes, rowsCount, served);
   }
 
   // Column statistics are used by the CBO and, with plan stats on, by size-only planning.

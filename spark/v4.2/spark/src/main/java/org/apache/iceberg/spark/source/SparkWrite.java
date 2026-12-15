@@ -255,10 +255,11 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
               writeSchema,
               dsSchema,
               writeConf.cadenceStatsColumns(),
+              writeConf.cadenceStatsColumnGroups(),
               writeConf.cadenceStatsMaxColumns(),
               writeConf.cadenceStatsNdvLgK(),
               writeConf.cadenceStatsMaxTaskSketchBytes());
-      return spec.size() > 0 ? spec : null;
+      return spec.size() > 0 || spec.groupCount() > 0 ? spec : null;
     } catch (RuntimeException e) {
       // statistics are best effort: an invalid statistics setting must not fail the write
       LOG.warn("Writing {} without Cadence statistics: invalid configuration", table.name(), e);
