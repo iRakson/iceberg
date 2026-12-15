@@ -20,9 +20,12 @@ package org.apache.iceberg.spark.source;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.List;
 import java.util.Map;
 import org.apache.datasketches.theta.UpdateSketch;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.relocated.com.google.common.primitives.Ints;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.util.ByteBuffers;
@@ -44,12 +47,16 @@ import org.apache.spark.unsafe.types.UTF8String;
  * hashes {@code update(long)} and {@code update(int[])} exactly like the little-endian bytes of the
  * value.
  *
+ * <p>Per column group, a theta sketch of the value tuples of the rows in which every column of the
+ * group is non-null (see {@link GroupUpdater} for the tuple encoding).
+ *
  * <p>Statistics never fail the write: the first exception stops collection, and the task reports
  * the failure instead of statistics. Not thread-safe; one instance per write task.
  */
 final class CadenceStatsCollector {
   private final CadenceWriteSpec spec;
   private final Updater[] updaters;
+  private final GroupUpdater[] groupUpdaters;
   private long rowCount = 0L;
   private RuntimeException failure = null;
 
@@ -58,6 +65,16 @@ final class CadenceStatsCollector {
     this.updaters = new Updater[spec.size()];
     for (int i = 0; i < spec.size(); i += 1) {
       updaters[i] = newUpdater(spec.icebergType(i), spec.sparkType(i), spec.lgK());
+    }
+
+    this.groupUpdaters = new GroupUpdater[spec.groupCount()];
+    for (int i = 0; i < spec.groupCount(); i += 1) {
+      groupUpdaters[i] =
+          new GroupUpdater(
+              spec.groupOrdinals(i),
+              spec.groupIcebergTypes(i),
+              spec.groupSparkTypes(i),
+              spec.lgK());
     }
   }
 
@@ -78,6 +95,10 @@ final class CadenceStatsCollector {
           updater.add(row, ordinal);
         }
       }
+
+      for (GroupUpdater groupUpdater : groupUpdaters) {
+        groupUpdater.update(row);
+      }
     } catch (RuntimeException e) {
       this.failure = e;
     }
@@ -94,8 +115,13 @@ final class CadenceStatsCollector {
         columns.put(spec.fieldId(i), updaters[i].result(spec.fieldId(i), spec.icebergType(i)));
       }
 
+      Map<List<Integer>, byte[]> groups = Maps.newHashMap();
+      for (int i = 0; i < groupUpdaters.length; i += 1) {
+        groups.put(Ints.asList(spec.groupFieldIds(i)), groupUpdaters[i].result());
+      }
+
       return CadenceStatsMerger.fitSketchBudget(
-          new CadenceTableStats(rowCount, columns), spec.maxTaskSketchBytes(), spec.lgK());
+          new CadenceTableStats(rowCount, columns, groups), spec.maxTaskSketchBytes(), spec.lgK());
     } catch (RuntimeException e) {
       return CadenceTableStats.failed(e.toString());
     }
@@ -475,6 +501,147 @@ final class CadenceStatsCollector {
       byte[] value = row.getBinary(ordinal);
       addLength(value.length);
       sketch().update(value);
+    }
+  }
+
+  /**
+   * A theta sketch of one column group's value tuples, over the rows in which every column of the
+   * group is non-null.
+   *
+   * <p>A tuple is hashed as the concatenation, in the group's column order, of each value's Iceberg
+   * single-value serialization ({@link Conversions}, the bytes the column sketches hash) preceded
+   * by its length as a 4-byte big-endian integer. The encoding depends only on the values and their
+   * types, never on the table, so the sketches of two tables' groups can be intersected to estimate
+   * how many key tuples they share. The length prefixes keep tuples of variable-length values
+   * apart: ("ab", "c") and ("a", "bc") hash differently.
+   *
+   * <p>The tuple is built in a reused buffer; only decimals wider than a long and binaries
+   * allocate, as their column updaters do.
+   */
+  private static final class GroupUpdater {
+    private final int[] ordinals;
+    private final Type.TypeID[] typeIds;
+    private final DecimalType[] decimalTypes;
+    private final UpdateSketch sketch;
+    private ByteBuffer buffer = ByteBuffer.allocate(64);
+
+    GroupUpdater(
+        int[] ordinals,
+        Type[] icebergTypes,
+        org.apache.spark.sql.types.DataType[] sparkTypes,
+        int lgK) {
+      this.ordinals = ordinals;
+      this.typeIds = new Type.TypeID[ordinals.length];
+      this.decimalTypes = new DecimalType[ordinals.length];
+      for (int i = 0; i < ordinals.length; i += 1) {
+        typeIds[i] = icebergTypes[i].typeId();
+        if (typeIds[i] == Type.TypeID.DECIMAL) {
+          decimalTypes[i] = (DecimalType) sparkTypes[i];
+        }
+      }
+
+      this.sketch = UpdateSketch.builder().setNominalEntries(1 << lgK).build();
+    }
+
+    void update(InternalRow row) {
+      for (int ordinal : ordinals) {
+        if (row.isNullAt(ordinal)) {
+          return;
+        }
+      }
+
+      buffer.clear();
+      // the length prefixes are big-endian whatever a previous use left the buffer's order as
+      buffer.order(ByteOrder.BIG_ENDIAN);
+      for (int i = 0; i < ordinals.length; i += 1) {
+        append(row, i);
+      }
+
+      buffer.flip();
+      sketch.update(buffer);
+    }
+
+    private void append(InternalRow row, int column) {
+      int ordinal = ordinals[column];
+      switch (typeIds[column]) {
+        case BOOLEAN:
+          reserve(1).put((byte) (row.getBoolean(ordinal) ? 1 : 0));
+          break;
+        case INTEGER:
+        case DATE:
+          // fixed-width values are little-endian in the single-value serialization
+          reserve(4).putInt(Integer.reverseBytes(row.getInt(ordinal)));
+          break;
+        case LONG:
+        case TIMESTAMP:
+          reserve(8).putLong(Long.reverseBytes(row.getLong(ordinal)));
+          break;
+        case FLOAT:
+          int floatBits = Float.floatToRawIntBits(row.getFloat(ordinal));
+          reserve(4).putInt(Integer.reverseBytes(floatBits));
+          break;
+        case DOUBLE:
+          long doubleBits = Double.doubleToRawLongBits(row.getDouble(ordinal));
+          reserve(8).putLong(Long.reverseBytes(doubleBits));
+          break;
+        case DECIMAL:
+          appendDecimal(row, ordinal, decimalTypes[column]);
+          break;
+        case STRING:
+          UTF8String string = row.getUTF8String(ordinal);
+          string.writeTo(reserve(string.numBytes()));
+          break;
+        case BINARY:
+        case FIXED:
+          byte[] binary = row.getBinary(ordinal);
+          reserve(binary.length).put(binary);
+          break;
+        default:
+          throw new IllegalArgumentException(
+              "Unsupported type for Cadence statistics: " + typeIds[column]);
+      }
+    }
+
+    /** The unscaled value's minimal two's-complement big-endian bytes. */
+    private void appendDecimal(InternalRow row, int ordinal, DecimalType type) {
+      if (type.precision() <= Decimal.MAX_LONG_DIGITS()) {
+        long unscaled =
+            row instanceof UnsafeRow
+                ? row.getLong(ordinal)
+                : row.getDecimal(ordinal, type.precision(), type.scale()).toUnscaledLong();
+        int length = CompactDecimalUpdater.minimalBytes(unscaled);
+        ByteBuffer target = reserve(length);
+        for (int i = length - 1; i >= 0; i -= 1) {
+          target.put((byte) (unscaled >> (8 * i)));
+        }
+      } else {
+        byte[] unscaled =
+            row.getDecimal(ordinal, type.precision(), type.scale())
+                .toJavaBigDecimal()
+                .unscaledValue()
+                .toByteArray();
+        reserve(unscaled.length).put(unscaled);
+      }
+    }
+
+    /** Writes a value's length prefix and returns the buffer with room for the value. */
+    private ByteBuffer reserve(int length) {
+      int needed = 4 + length;
+      if (buffer.remaining() < needed) {
+        int capacity = Integer.highestOneBit(buffer.position() + needed) << 1;
+        ByteBuffer larger = ByteBuffer.allocate(capacity);
+        buffer.flip();
+        larger.put(buffer);
+        this.buffer = larger;
+      }
+
+      buffer.putInt(length);
+      return buffer;
+    }
+
+    byte[] result() {
+      sketch.rebuild();
+      return sketch.compact().toByteArray();
     }
   }
 }

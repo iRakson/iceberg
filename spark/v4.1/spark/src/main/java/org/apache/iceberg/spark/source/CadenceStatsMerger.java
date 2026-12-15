@@ -72,7 +72,33 @@ final class CadenceStatsMerger {
     }
 
     long rowCount = inputs.stream().mapToLong(CadenceTableStats::rowCount).sum();
-    return new CadenceTableStats(rowCount, columns);
+    return new CadenceTableStats(rowCount, columns, combineGroups(inputs, schema, lgK));
+  }
+
+  /**
+   * Unions the sketches of the column groups every input has, for the same field ids in the same
+   * order. A group one input lacks is dropped: its sketch would not cover that input's rows, and a
+   * distinct count of only some rows must never be served.
+   */
+  private static Map<List<Integer>, byte[]> combineGroups(
+      List<CadenceTableStats> inputs, Schema schema, int lgK) {
+    Set<List<Integer>> keys = Sets.newHashSet(inputs.get(0).groups().keySet());
+    inputs.forEach(input -> keys.retainAll(input.groups().keySet()));
+
+    Map<List<Integer>, byte[]> groups = Maps.newHashMap();
+    for (List<Integer> fieldIds : keys) {
+      boolean inSchema =
+          fieldIds.stream()
+              .map(schema::findField)
+              .allMatch(field -> field != null && field.type().isPrimitiveType());
+      if (inSchema) {
+        List<byte[]> parts =
+            inputs.stream().map(input -> input.groups().get(fieldIds)).collect(Collectors.toList());
+        groups.put(fieldIds, union(parts, lgK));
+      }
+    }
+
+    return groups;
   }
 
   private static CadenceColumnStats combineColumn(
@@ -141,7 +167,8 @@ final class CadenceStatsMerger {
   /**
    * Keeps one task's sketches under {@code maxBytes}, so the task results of a write with many
    * tasks fit in the driver: lowers the sketches' size (and accuracy) step by step, and drops them
-   * if even the smallest size does not fit. Counts and bounds are kept.
+   * if even the smallest size does not fit. Counts and bounds are kept. Column group sketches count
+   * towards the budget and are resized and dropped with the column sketches.
    */
   static CadenceTableStats fitSketchBudget(CadenceTableStats stats, long maxBytes, int lgK) {
     if (sketchBytes(stats) <= maxBytes) {
@@ -157,7 +184,15 @@ final class CadenceStatsMerger {
             sketch == null ? column : column.withSketch(union(List.of(sketch), lg)));
       }
 
-      CadenceTableStats candidate = new CadenceTableStats(stats.rowCount(), resized);
+      int resizedLgK = lg;
+      Map<List<Integer>, byte[]> resizedGroups = Maps.newHashMap();
+      stats
+          .groups()
+          .forEach(
+              (fieldIds, sketch) ->
+                  resizedGroups.put(fieldIds, union(List.of(sketch), resizedLgK)));
+
+      CadenceTableStats candidate = new CadenceTableStats(stats.rowCount(), resized, resizedGroups);
       if (sketchBytes(candidate) <= maxBytes) {
         return candidate;
       }
@@ -169,8 +204,11 @@ final class CadenceStatsMerger {
   }
 
   private static long sketchBytes(CadenceTableStats stats) {
-    return stats.columns().values().stream()
-        .mapToLong(c -> c.sketch() == null ? 0L : c.sketch().length)
-        .sum();
+    long columnBytes =
+        stats.columns().values().stream()
+            .mapToLong(c -> c.sketch() == null ? 0L : c.sketch().length)
+            .sum();
+    long groupBytes = stats.groups().values().stream().mapToLong(sketch -> sketch.length).sum();
+    return columnBytes + groupBytes;
   }
 }

@@ -38,6 +38,7 @@ import static org.apache.iceberg.TableProperties.PARQUET_VARIANT_BUFFER_SIZE;
 import static org.apache.spark.sql.connector.write.RowLevelOperation.Command.DELETE;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -778,6 +779,30 @@ public class SparkWriteConf {
         .filter(name -> !name.isEmpty())
         .map(name -> name.toLowerCase(Locale.ROOT))
         .collect(Collectors.toSet());
+  }
+
+  /**
+   * The column groups to collect a distinct count and key sketch for: each group's lower-case
+   * column names, in the order they were written. Groups of fewer than two columns are left in; the
+   * write ignores them.
+   */
+  public List<List<String>> cadenceStatsColumnGroups() {
+    String groups =
+        confParser
+            .stringConf()
+            .sessionConf(SparkSQLProperties.CADENCE_STATS_COLUMN_GROUPS)
+            .defaultValue("")
+            .parse();
+    return Arrays.stream(groups.split(","))
+        .map(String::trim)
+        .filter(group -> !group.isEmpty())
+        .map(
+            group ->
+                Arrays.stream(group.split("\\+"))
+                    .map(name -> name.trim().toLowerCase(Locale.ROOT))
+                    .filter(name -> !name.isEmpty())
+                    .collect(Collectors.toList()))
+        .collect(Collectors.toList());
   }
 
   public int cadenceStatsMaxColumns() {
