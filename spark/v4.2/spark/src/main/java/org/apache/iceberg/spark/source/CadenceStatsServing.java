@@ -71,6 +71,20 @@ final class CadenceStatsServing {
   /** What a scan of {@code snapshot} is served; {@link Served#NONE} if there are no statistics. */
   static Served serve(
       Table table, Snapshot snapshot, Schema readSchema, long scanRows, int maxSnapshotLag) {
+    return serve(table, snapshot, readSchema, scanRows, maxSnapshotLag, Map.of());
+  }
+
+  /**
+   * As above, for a scan that knows the bounds and null counts of the files it reads ({@code
+   * scanBounds}, by field id): they are served in place of the table's.
+   */
+  static Served serve(
+      Table table,
+      Snapshot snapshot,
+      Schema readSchema,
+      long scanRows,
+      int maxSnapshotLag,
+      Map<Integer, CadenceScanBounds.Range> scanBounds) {
     boolean boundsValid = true;
     Snapshot current = snapshot;
     for (int lag = 0; current != null && lag <= maxSnapshotLag; lag += 1) {
@@ -85,7 +99,7 @@ final class CadenceStatsServing {
         CadenceStatsFiles.Summary summary =
             CadenceStatsFiles.loadSummary(table, current, file.get());
         return new Served(
-            toSpark(table, readSchema, summary, scanRows, boundsValid),
+            toSpark(table, readSchema, summary, scanRows, boundsValid, scanBounds),
             groupDistinctCounts(table, summary, scanRows),
             table,
             file.get());
@@ -191,7 +205,8 @@ final class CadenceStatsServing {
       Schema readSchema,
       CadenceStatsFiles.Summary summary,
       long scanRows,
-      boolean boundsValid) {
+      boolean boundsValid,
+      Map<Integer, CadenceScanBounds.Range> scanBounds) {
     Map<NamedReference, ColumnStatistics> result = Maps.newHashMap();
     for (Types.NestedField field : readSchema.columns()) {
       Long ndv = summary.ndvs().get(field.fieldId());
@@ -210,7 +225,14 @@ final class CadenceStatsServing {
         result.put(
             FieldReference.column(name),
             counts != null
-                ? withCounts(field, distinct, counts, summary.rowCount(), scanRows, boundsValid)
+                ? withCounts(
+                    field,
+                    distinct,
+                    counts,
+                    summary.rowCount(),
+                    scanRows,
+                    boundsValid,
+                    scanBounds.get(field.fieldId()))
                 : new SparkColumnStatistics(distinct, null, null, null, null, null, null));
       }
     }
@@ -224,7 +246,8 @@ final class CadenceStatsServing {
       CadenceColumnStats counts,
       long statsRows,
       long scanRows,
-      boolean boundsValid) {
+      boolean boundsValid,
+      CadenceScanBounds.Range scanRange) {
     DataType sparkType = SparkSchemaUtil.convert(field.type());
     Long avgLen = null;
     Long maxLen = null;
@@ -238,13 +261,20 @@ final class CadenceStatsServing {
 
     Object min = null;
     Object max = null;
-    if (boundsValid && counts.lower() != null && counts.upper() != null) {
+    if (scanRange != null) {
+      // the files the scan reads: within the table's bounds, and valid after appends too
+      min = toCatalyst(field.type(), scanRange.lower());
+      max = toCatalyst(field.type(), scanRange.upper());
+    } else if (boundsValid && counts.lower() != null && counts.upper() != null) {
       min = toCatalyst(field.type(), counts.lower());
       max = toCatalyst(field.type(), counts.upper());
     }
 
-    return new SparkColumnStatistics(
-        distinct, min, max, scale(counts.nullCount(), statsRows, scanRows), avgLen, maxLen, null);
+    long nullCount =
+        scanRange != null && scanRange.nullCount() != null
+            ? scanRange.nullCount()
+            : scale(counts.nullCount(), statsRows, scanRows);
+    return new SparkColumnStatistics(distinct, min, max, nullCount, avgLen, maxLen, null);
   }
 
   private static long scale(long count, long statsRows, long scanRows) {

@@ -473,6 +473,14 @@ public class SparkReadConf {
     return Pair.of(startSnapshotId, endSnapshotId);
   }
 
+  public boolean cadenceStatsScanBounds() {
+    return confParser
+        .booleanConf()
+        .sessionConf(SparkSQLProperties.CADENCE_STATS_SCAN_BOUNDS)
+        .defaultValue(SparkSQLProperties.CADENCE_STATS_SCAN_BOUNDS_DEFAULT)
+        .parse();
+  }
+
   public int cadenceStatsMaxSnapshotLag() {
     int lag =
         confParser
