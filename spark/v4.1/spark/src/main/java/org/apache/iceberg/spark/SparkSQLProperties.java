@@ -216,4 +216,12 @@ public class SparkSQLProperties {
   public static final String CADENCE_STATS_MAX_SNAPSHOT_LAG =
       "spark.sql.iceberg.cadence.stats.max-snapshot-lag";
   public static final int CADENCE_STATS_MAX_SNAPSHOT_LAG_DEFAULT = 10;
+
+  // Whether a scan whose files were pruned by filters reports the bounds and null counts of the
+  // files it reads, from their metrics, in place of those of the whole table. It needs the planned
+  // tasks to carry the metrics, which they do for the columns of file-level runtime filters
+  // (spark.sql.iceberg.runtime-filter.file-metrics.enabled)
+  public static final String CADENCE_STATS_SCAN_BOUNDS =
+      "spark.sql.iceberg.cadence.stats.scan-bounds.enabled";
+  public static final boolean CADENCE_STATS_SCAN_BOUNDS_DEFAULT = false;
 }

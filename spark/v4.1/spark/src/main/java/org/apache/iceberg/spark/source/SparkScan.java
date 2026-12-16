@@ -236,9 +236,19 @@ abstract class SparkScan implements Scan, SupportsReportStatistics {
     CadenceStatsServing.Served served = CadenceStatsServing.Served.NONE;
     if (readConf.reportColumnStats() && statsPlanningEnabled()) {
       try {
+        // files pruned by filters: the columns span what those that are left hold
+        Map<Integer, CadenceScanBounds.Range> scanBounds =
+            !filters.isEmpty() && readConf.cadenceStatsScanBounds()
+                ? CadenceScanBounds.of(projection(), taskGroups())
+                : Map.of();
         served =
             CadenceStatsServing.serve(
-                table, snapshot, projection(), rowsCount, readConf.cadenceStatsMaxSnapshotLag());
+                table,
+                snapshot,
+                projection(),
+                rowsCount,
+                readConf.cadenceStatsMaxSnapshotLag(),
+                scanBounds);
       } catch (RuntimeException e) {
         // statistics only help planning: a missing or unreadable statistics file must not fail
         // the query

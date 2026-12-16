@@ -565,6 +565,84 @@ public class TestCadenceStats extends TestBaseWithCatalog {
         });
   }
 
+  private Statistics statisticsOfIdsBelow(long bound) {
+    SparkScanBuilder builder =
+        new SparkScanBuilder(spark, table(), CaseInsensitiveStringMap.empty());
+    builder.pushPredicates(
+        new org.apache.spark.sql.connector.expressions.filter.Predicate[] {
+          new org.apache.spark.sql.connector.expressions.filter.Predicate(
+              "<",
+              new org.apache.spark.sql.connector.expressions.Expression[] {
+                FieldReference.apply("id"),
+                org.apache.spark.sql.connector.expressions.LiteralValue.apply(
+                    bound, org.apache.spark.sql.types.DataTypes.LongType)
+              })
+        });
+    return ((SparkScan) builder.build()).estimateStatistics();
+  }
+
+  @TestTemplate
+  public void testPrunedScanReportsTheBoundsOfItsFiles() throws Exception {
+    // ten partitions of a hundred ids
+    sql(
+        "CREATE TABLE %s (%s) USING iceberg PARTITIONED BY (truncate(100, id))",
+        tableName, COLUMNS);
+    append(0, 600);
+    append(600, 1000);
+
+    Map<String, String> tableBounds =
+        ImmutableMap.of(
+            SQLConf.CBO_ENABLED().key(),
+            "true",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED,
+            "true");
+    withSQLConf(
+        tableBounds,
+        () -> {
+          Statistics stats = statisticsOfIdsBelow(200L);
+          assertThat(stats.numRows().getAsLong()).isEqualTo(200L);
+          // the bounds of the table, though the scan reads a fifth of it
+          assertThat(colStats(stats, "ts").max()).contains(999_000_000L);
+        });
+
+    withSQLConf(
+        ImmutableMap.<String, String>builder()
+            .putAll(tableBounds)
+            .put(SparkSQLProperties.CADENCE_STATS_SCAN_BOUNDS, "true")
+            .build(),
+        () -> {
+          Statistics stats = statisticsOfIdsBelow(200L);
+          assertThat(stats.numRows().getAsLong()).isEqualTo(200L);
+          assertThat(colStats(stats, "id").min()).contains(0L);
+          assertThat(colStats(stats, "id").max()).contains(199L);
+          assertThat(colStats(stats, "ts").min()).contains(0L);
+          assertThat(colStats(stats, "ts").max()).contains(199_000_000L);
+          // the planned tasks carry the metrics of the columns runtime filters can use, which
+          // floating point columns are not: these keep the bounds of the table
+          assertThat(colStats(stats, "db").max()).contains(999 / 4.0d);
+          assertThat(colStats(stats, "id").nullCount().getAsLong()).isZero();
+          // strings keep the statistics of the table, scaled
+          assertThat(colStats(stats, "s").min()).isEmpty();
+          assertThat(colStats(stats, "s").nullCount().getAsLong()).isEqualTo(20L);
+
+          // a scan of all files is told what the table statistics hold
+          Statistics all = scanStatistics();
+          assertThat(all.numRows().getAsLong()).isEqualTo(1000L);
+          assertThat(colStats(all, "id").distinctCount().getAsLong()).isEqualTo(1000L);
+        });
+
+    // without file metrics in the planned tasks nothing changes
+    withSQLConf(
+        ImmutableMap.of(
+            SQLConf.CBO_ENABLED().key(),
+            "true",
+            SparkSQLProperties.RUNTIME_FILTER_FILE_METRICS_ENABLED,
+            "false",
+            SparkSQLProperties.CADENCE_STATS_SCAN_BOUNDS,
+            "true"),
+        () -> assertThat(colStats(statisticsOfIdsBelow(200L), "ts").max()).contains(999_000_000L));
+  }
+
   @TestTemplate
   public void testStatisticsFileHasStandardBlobsForOtherEngines() throws Exception {
     createTable();
