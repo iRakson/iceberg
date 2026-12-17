@@ -214,4 +214,18 @@ public class SparkSQLProperties {
   public static final String CADENCE_STATS_SCAN_BOUNDS =
       "spark.sql.iceberg.cadence.stats.scan-bounds.enabled";
   public static final boolean CADENCE_STATS_SCAN_BOUNDS_DEFAULT = false;
+
+  // Whether a write that replaces only part of a table (a dynamic partition overwrite, an overwrite
+  // by a filter) keeps the table's statistics: the new rows' statistics are merged onto the
+  // previous ones. Distinct counts and bounds then still cover the replaced rows (they can only be
+  // too high or too wide), null counts and lengths are scaled to the rows that remain
+  public static final String CADENCE_STATS_PARTIAL_OVERWRITE =
+      "spark.sql.iceberg.cadence.stats.partial-overwrite.enabled";
+  public static final boolean CADENCE_STATS_PARTIAL_OVERWRITE_DEFAULT = false;
+
+  // Statistics are no longer kept across partial overwrites once the rows replaced since they were
+  // last exact exceed this fraction of the table's rows
+  public static final String CADENCE_STATS_MAX_REPLACED_FRACTION =
+      "spark.sql.iceberg.cadence.stats.partial-overwrite.max-replaced-fraction";
+  public static final String CADENCE_STATS_MAX_REPLACED_FRACTION_DEFAULT = "0.2";
 }

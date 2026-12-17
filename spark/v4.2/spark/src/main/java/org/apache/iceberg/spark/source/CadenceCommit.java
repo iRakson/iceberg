@@ -43,6 +43,11 @@ import org.slf4j.LoggerFactory;
  *
  * <ul>
  *   <li>a full overwrite replaces them;
+ *   <li>a partial overwrite (some partitions, or the rows matching a filter) merges onto what is
+ *       left of the parent's statistics after the replaced rows are gone. Which rows went is not
+ *       known, so sketches and bounds are kept (see {@link CadenceStatsMerger#afterRemoving}); once
+ *       the rows replaced since the statistics were last exact exceed a fraction of the table, no
+ *       statistics are written;
  *   <li>an append merges onto the parent's statistics: counts add, bounds widen, sketches union. An
  *       append onto a non-empty table without valid statistics ("first contact") writes none: the
  *       rows already in the table were never observed.
@@ -62,6 +67,7 @@ final class CadenceCommit {
   private final String writeOp;
   private final String branch;
   private final int lgK;
+  private final double maxReplacedFraction;
   private final String createdBy;
   private StatisticsFile written = null;
 
@@ -71,12 +77,14 @@ final class CadenceCommit {
       String writeOp,
       String branch,
       int lgK,
+      double maxReplacedFraction,
       String createdBy) {
     this.table = table;
     this.delta = delta;
     this.writeOp = writeOp;
     this.branch = branch;
     this.lgK = lgK;
+    this.maxReplacedFraction = maxReplacedFraction;
     this.createdBy = createdBy;
     if (table instanceof BaseTransaction.TransactionTable) {
       // CTAS/RTAS: the table is already a transaction's table; stage into that transaction.
@@ -98,6 +106,7 @@ final class CadenceCommit {
       String writeOp,
       String branch,
       int lgK,
+      double maxReplacedFraction,
       String createdBy) {
     try {
       List<CadenceTableStats> taskStats = Lists.newArrayList();
@@ -133,7 +142,8 @@ final class CadenceCommit {
           delta.rowCount(),
           delta.columns().size(),
           (System.nanoTime() - start) / 1_000_000);
-      return Optional.of(new CadenceCommit(table, delta, writeOp, branch, lgK, createdBy));
+      return Optional.of(
+          new CadenceCommit(table, delta, writeOp, branch, lgK, maxReplacedFraction, createdBy));
     } catch (RuntimeException e) {
       LOG.warn(
           "Cadence: cannot combine statistics for {}; committing without them", table.name(), e);
@@ -174,14 +184,21 @@ final class CadenceCommit {
         return;
       }
 
-      Optional<CadenceTableStats> stats = statsFor(snapshot);
-      if (stats.isEmpty()) {
+      Optional<Merged> merged = statsFor(snapshot);
+      if (merged.isEmpty()) {
         return;
       }
 
+      CadenceTableStats stats = merged.get().stats;
       this.written =
           CadenceStatsFiles.write(
-              target, snapshot, stats.get(), writeOp, snapshot.parentId(), createdBy);
+              target,
+              snapshot,
+              stats,
+              writeOp,
+              snapshot.parentId(),
+              merged.get().replacedRows,
+              createdBy);
       if (written != null) {
         target.updateStatistics().setStatistics(written).commit();
         LOG.info(
@@ -189,8 +206,8 @@ final class CadenceCommit {
             table.name(),
             snapshot.snapshotId(),
             writeOp,
-            stats.get().rowCount(),
-            stats.get().columns().size(),
+            stats.rowCount(),
+            stats.columns().size(),
             (System.nanoTime() - start) / 1_000_000,
             written.path());
       }
@@ -200,28 +217,72 @@ final class CadenceCommit {
     }
   }
 
-  private Optional<CadenceTableStats> statsFor(Snapshot snapshot) {
+  /** A snapshot's statistics and the rows replaced since they were last exact. */
+  private static final class Merged {
+    private final CadenceTableStats stats;
+    private final long replacedRows;
+
+    private Merged(CadenceTableStats stats, long replacedRows) {
+      this.stats = stats;
+      this.replacedRows = replacedRows;
+    }
+  }
+
+  private Optional<Merged> statsFor(Snapshot snapshot) {
     if (CadenceStatsFiles.OVERWRITE.equals(writeOp) || snapshot.parentId() == null) {
-      return Optional.of(delta);
+      return Optional.of(new Merged(delta, 0L));
     }
 
     Snapshot parent = target.snapshot(snapshot.parentId());
     if (parent == null || CadenceStatsFiles.totalRecords(parent) == 0) {
-      return Optional.of(delta);
+      return Optional.of(new Merged(delta, 0L));
     }
 
     Optional<CadenceTableStats> base = CadenceStatsFiles.loadForMerge(target, parent);
     if (base.isEmpty()) {
       LOG.info(
           "Cadence: {} snapshot {} has data but no valid statistics; not writing statistics"
-              + " for this append",
+              + " for this {}",
           table.name(),
-          parent.snapshotId());
+          parent.snapshotId(),
+          writeOp);
       return Optional.empty();
     }
 
+    long replacedRows = CadenceStatsFiles.replacedRows(target, parent);
+    CadenceTableStats kept = base.get();
+    if (CadenceStatsFiles.PARTIAL_OVERWRITE.equals(writeOp)) {
+      // The rows the overwrite removed: what the parent had and the write added, less what is
+      // there now.
+      long totalRecords = CadenceStatsFiles.totalRecords(snapshot);
+      long removedRows = kept.rowCount() + delta.rowCount() - totalRecords;
+      if (totalRecords < 0 || removedRows < 0 || removedRows > kept.rowCount()) {
+        LOG.info(
+            "Cadence: cannot tell how many rows of {} snapshot {} were replaced; not writing"
+                + " statistics",
+            table.name(),
+            parent.snapshotId());
+        return Optional.empty();
+      }
+
+      replacedRows += removedRows;
+      if (replacedRows > maxReplacedFraction * totalRecords) {
+        LOG.info(
+            "Cadence: {} of the {} rows of {} were replaced since its statistics were last exact;"
+                + " not writing statistics",
+            replacedRows,
+            totalRecords,
+            table.name());
+        return Optional.empty();
+      }
+
+      kept = CadenceStatsMerger.afterRemoving(kept, removedRows);
+    }
+
     return Optional.of(
-        CadenceStatsMerger.combine(ImmutableList.of(base.get(), delta), target.schema(), lgK));
+        new Merged(
+            CadenceStatsMerger.combine(ImmutableList.of(kept, delta), target.schema(), lgK),
+            replacedRows));
   }
 
   private void deleteWritten() {

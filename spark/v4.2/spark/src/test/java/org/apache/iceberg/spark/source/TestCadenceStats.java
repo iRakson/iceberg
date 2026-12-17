@@ -55,6 +55,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException;
 import org.apache.spark.sql.connector.expressions.FieldReference;
 import org.apache.spark.sql.connector.read.Statistics;
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics;
+import org.apache.spark.sql.functions;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.sql.util.CaseInsensitiveStringMap;
@@ -82,6 +83,8 @@ public class TestCadenceStats extends TestBaseWithCatalog {
     spark.conf().unset(SparkSQLProperties.CADENCE_STATS_COLUMNS);
     spark.conf().unset(SparkSQLProperties.CADENCE_STATS_MAX_TASK_SKETCH_BYTES);
     spark.conf().unset(SparkSQLProperties.CADENCE_STATS_MAX_JOB_SKETCH_BYTES);
+    spark.conf().unset(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE);
+    spark.conf().unset(SparkSQLProperties.CADENCE_STATS_MAX_REPLACED_FRACTION);
     sql("DROP TABLE IF EXISTS %s", tableName);
   }
 
@@ -361,6 +364,116 @@ public class TestCadenceStats extends TestBaseWithCatalog {
     assertThat(CadenceStatsFiles.fileFor(table, table.currentSnapshot())).isEmpty();
   }
 
+  // The rows of one day (a partition of the tables below): ids from, from + 30, ...
+  private static String firstDayRows(long from, long to) {
+    return String.format("SELECT * FROM (%s) WHERE d = DATE '2024-01-01'", rows(from, to));
+  }
+
+  private void overwriteFirstDay(long from, long to) {
+    spark.conf().set("spark.sql.sources.partitionOverwriteMode", "dynamic");
+    try {
+      sql("INSERT OVERWRITE %s %s", tableName, firstDayRows(from, to));
+    } finally {
+      spark.conf().unset("spark.sql.sources.partitionOverwriteMode");
+    }
+  }
+
+  @TestTemplate
+  public void testPartitionOverwriteKeepsStatistics() throws Exception {
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE, "true");
+    sql("CREATE TABLE %s (%s) USING iceberg PARTITIONED BY (d)", tableName, COLUMNS);
+    append(0, 1000);
+    // The first day has the 34 ids 0, 30, ..., 990; replace them by the 10 ids 3000, ..., 3270.
+    overwriteFirstDay(3000, 3300);
+
+    Table table = table();
+    Snapshot snapshot = table.currentSnapshot();
+    assertThat(sql("SELECT count(*) FROM %s", tableName).get(0)[0]).isEqualTo(976L);
+    CadenceTableStats stats = statsOf(table, snapshot);
+    assertThat(stats.rowCount()).isEqualTo(976L);
+    assertThat(CadenceStatsFiles.replacedRows(table, snapshot)).isEqualTo(34L);
+    // Distinct counts still include the replaced rows: never too low.
+    CadenceColumnStats id = column(table, stats, "id");
+    assertThat(ndv(id)).isEqualTo(1010L);
+    assertThat(lower(table, id, "id")).isEqualTo(0L);
+    assertThat(upper(table, id, "id")).isEqualTo(3270L);
+    assertThat(ndv(column(table, stats, "d"))).isEqualTo(30L);
+    // Counts describe the table's rows: nulls of the 966 rows kept are scaled from the 100 in
+    // 1000 before, and all 10 new rows (ids that are multiples of 10) have a null s.
+    CadenceColumnStats s = column(table, stats, "s");
+    assertThat(s.nullCount()).isEqualTo(97L + 10L);
+    assertThat(s.nullCount() + s.nonNullCount()).isEqualTo(976L);
+
+    // The scan is served them.
+    withSQLConf(
+        ImmutableMap.of(SQLConf.CBO_ENABLED().key(), "true"),
+        () -> {
+          Statistics served = scanStatistics();
+          assertThat(served.numRows().getAsLong()).isEqualTo(976L);
+          assertThat(colStats(served, "id").distinctCount().getAsLong()).isEqualTo(976L);
+          assertThat(colStats(served, "id").max()).contains(3270L);
+        });
+
+    // An append merges onto them and keeps the count of replaced rows.
+    append(5000, 5100);
+    table = table();
+    stats = statsOf(table, table.currentSnapshot());
+    assertThat(stats.rowCount()).isEqualTo(1076L);
+    assertThat(ndv(column(table, stats, "id"))).isEqualTo(1110L);
+    assertThat(CadenceStatsFiles.replacedRows(table, table.currentSnapshot())).isEqualTo(34L);
+  }
+
+  @TestTemplate
+  public void testPartitionOverwritesStopKeepingStatisticsPastTheLimit() throws Exception {
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE, "true");
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_MAX_REPLACED_FRACTION, "0.05");
+    sql("CREATE TABLE %s (%s) USING iceberg PARTITIONED BY (d)", tableName, COLUMNS);
+    append(0, 1000);
+    // 34 of 1000 rows replaced: within 5%.
+    overwriteFirstDay(0, 1000);
+    Table table = table();
+    assertThat(statsOf(table, table.currentSnapshot()).rowCount()).isEqualTo(1000L);
+    assertThat(ndv(column(table, statsOf(table, table.currentSnapshot()), "id"))).isEqualTo(1000L);
+
+    // 68 replaced by now: over it.
+    overwriteFirstDay(0, 1000);
+    table = table();
+    assertThat(CadenceStatsFiles.fileFor(table, table.currentSnapshot())).isEmpty();
+    withSQLConf(
+        ImmutableMap.of(SQLConf.CBO_ENABLED().key(), "true"),
+        () -> assertThat(scanStatistics().columnStats()).isEmpty());
+  }
+
+  @TestTemplate
+  public void testOverwriteByFilterKeepsStatistics() throws Exception {
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE, "true");
+    sql("CREATE TABLE %s (%s) USING iceberg PARTITIONED BY (d)", tableName, COLUMNS);
+    append(0, 1000);
+    spark
+        .sql(firstDayRows(3000, 3300))
+        .writeTo(tableName)
+        .overwrite(functions.col("d").equalTo(functions.lit(java.sql.Date.valueOf("2024-01-01"))));
+
+    Table table = table();
+    CadenceTableStats stats = statsOf(table, table.currentSnapshot());
+    assertThat(stats.rowCount()).isEqualTo(976L);
+    assertThat(ndv(column(table, stats, "id"))).isEqualTo(1010L);
+    assertThat(CadenceStatsFiles.replacedRows(table, table.currentSnapshot())).isEqualTo(34L);
+  }
+
+  @TestTemplate
+  public void testPartitionOverwriteOntoNoStatisticsWritesNone() throws Exception {
+    sql("CREATE TABLE %s (%s) USING iceberg PARTITIONED BY (d)", tableName, COLUMNS);
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_ENABLED, "false");
+    append(0, 1000);
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_ENABLED, "true");
+    spark.conf().set(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE, "true");
+    overwriteFirstDay(3000, 3300);
+
+    Table table = table();
+    assertThat(CadenceStatsFiles.fileFor(table, table.currentSnapshot())).isEmpty();
+  }
+
   @TestTemplate
   public void testDynamicOverwriteOfUnpartitionedTable() throws Exception {
     createTable();
@@ -452,7 +565,8 @@ public class TestCadenceStats extends TestBaseWithCatalog {
     Snapshot snapshot = table.currentSnapshot();
     CadenceTableStats stats = statsOf(table, snapshot);
     StatisticsFile stale =
-        CadenceStatsFiles.write(table, snapshot, stats, CadenceStatsFiles.APPEND, 12345L, "test");
+        CadenceStatsFiles.write(
+            table, snapshot, stats, CadenceStatsFiles.APPEND, 12345L, 0L, "test");
     table.updateStatistics().setStatistics(stale).commit();
     table.refresh();
 

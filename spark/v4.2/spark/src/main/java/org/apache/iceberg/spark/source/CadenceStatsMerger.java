@@ -76,6 +76,50 @@ final class CadenceStatsMerger {
   }
 
   /**
+   * Statistics of what is left of {@code stats} after {@code removedRows} of its rows are gone,
+   * without knowing which: the row count is exact, null counts and lengths are scaled to the rows
+   * that remain, and sketches and bounds are kept, so distinct counts can only be too high and
+   * bounds too wide.
+   */
+  static CadenceTableStats afterRemoving(CadenceTableStats stats, long removedRows) {
+    Preconditions.checkArgument(
+        removedRows >= 0 && removedRows <= stats.rowCount(),
+        "Cannot remove %s of %s rows",
+        removedRows,
+        stats.rowCount());
+    if (removedRows == 0) {
+      return stats;
+    }
+
+    long remaining = stats.rowCount() - removedRows;
+    double kept = (double) remaining / stats.rowCount();
+    Map<Integer, CadenceColumnStats> columns = Maps.newHashMap();
+    stats
+        .columns()
+        .forEach(
+            (fieldId, column) -> {
+              if (column.hasCounts()) {
+                long nullCount = Math.min(remaining, Math.round(column.nullCount() * kept));
+                columns.put(
+                    fieldId,
+                    new CadenceColumnStats(
+                        fieldId,
+                        true,
+                        nullCount,
+                        remaining - nullCount,
+                        Math.round(column.sumLen() * kept),
+                        column.maxLen(),
+                        column.lower(),
+                        column.upper(),
+                        column.sketch()));
+              } else {
+                columns.put(fieldId, column);
+              }
+            });
+    return new CadenceTableStats(remaining, columns, stats.groups());
+  }
+
+  /**
    * Unions the sketches of the column groups every input has, for the same field ids in the same
    * order. A group one input lacks is dropped: its sketch would not cover that input's rows, and a
    * distinct count of only some rows must never be served.
