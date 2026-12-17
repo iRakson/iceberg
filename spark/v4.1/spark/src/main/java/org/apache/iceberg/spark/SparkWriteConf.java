@@ -766,6 +766,29 @@ public class SparkWriteConf {
         .parse();
   }
 
+  public boolean cadenceStatsPartialOverwrite() {
+    return confParser
+        .booleanConf()
+        .sessionConf(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE)
+        .defaultValue(SparkSQLProperties.CADENCE_STATS_PARTIAL_OVERWRITE_DEFAULT)
+        .parse();
+  }
+
+  public double cadenceStatsMaxReplacedFraction() {
+    double fraction =
+        Double.parseDouble(
+            confParser
+                .stringConf()
+                .sessionConf(SparkSQLProperties.CADENCE_STATS_MAX_REPLACED_FRACTION)
+                .defaultValue(SparkSQLProperties.CADENCE_STATS_MAX_REPLACED_FRACTION_DEFAULT)
+                .parse());
+    Preconditions.checkArgument(
+        fraction >= 0.0 && fraction <= 1.0,
+        "%s must be between 0 and 1",
+        SparkSQLProperties.CADENCE_STATS_MAX_REPLACED_FRACTION);
+    return fraction;
+  }
+
   /** Lower-case names of the columns to collect statistics on; empty for any column. */
   public Set<String> cadenceStatsColumns() {
     String columns =

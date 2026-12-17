@@ -275,7 +275,13 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
             "Iceberg %s Spark %s (Cadence)",
             IcebergBuild.fullVersion(), sparkContext.sc().version());
     return CadenceCommit.prepare(
-            table, messages, writeOp, branch, writeConf.cadenceStatsNdvLgK(), createdBy)
+            table,
+            messages,
+            writeOp,
+            branch,
+            writeConf.cadenceStatsNdvLgK(),
+            writeConf.cadenceStatsMaxReplacedFraction(),
+            createdBy)
         .orElse(null);
   }
 
@@ -431,9 +437,13 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
 
   private class DynamicOverwrite extends BaseBatchWrite {
     // On a table that has only ever been unpartitioned, replacing partitions replaces the table.
+    private boolean replacesTable() {
+      return table.specs().size() == 1 && table.spec().isUnpartitioned();
+    }
+
     @Override
     protected boolean collectsCadenceStats() {
-      return table.specs().size() == 1 && table.spec().isUnpartitioned();
+      return replacesTable() || writeConf.cadenceStatsPartialOverwrite();
     }
 
     @Override
@@ -445,8 +455,9 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
         return;
       }
 
-      CadenceCommit cadence =
-          collectsCadenceStats() ? cadenceCommit(messages, CadenceStatsFiles.OVERWRITE) : null;
+      String writeOp =
+          replacesTable() ? CadenceStatsFiles.OVERWRITE : CadenceStatsFiles.PARTIAL_OVERWRITE;
+      CadenceCommit cadence = collectsCadenceStats() ? cadenceCommit(messages, writeOp) : null;
       ReplacePartitions dynamicOverwrite =
           cadence != null ? cadence.table().newReplacePartitions() : table.newReplacePartitions();
       IsolationLevel isolationLevel = writeConf.isolationLevel();
@@ -486,15 +497,20 @@ abstract class SparkWrite extends BaseSparkWrite implements Write, RequiresDistr
     }
 
     // Only an overwrite of every row replaces the table's content.
-    @Override
-    protected boolean collectsCadenceStats() {
+    private boolean replacesTable() {
       return overwriteExpr == Expressions.alwaysTrue();
     }
 
     @Override
+    protected boolean collectsCadenceStats() {
+      return replacesTable() || writeConf.cadenceStatsPartialOverwrite();
+    }
+
+    @Override
     public void commit(WriterCommitMessage[] messages) {
-      CadenceCommit cadence =
-          collectsCadenceStats() ? cadenceCommit(messages, CadenceStatsFiles.OVERWRITE) : null;
+      String writeOp =
+          replacesTable() ? CadenceStatsFiles.OVERWRITE : CadenceStatsFiles.PARTIAL_OVERWRITE;
+      CadenceCommit cadence = collectsCadenceStats() ? cadenceCommit(messages, writeOp) : null;
       OverwriteFiles overwriteFiles =
           cadence != null ? cadence.table().newOverwrite() : table.newOverwrite();
       overwriteFiles.overwriteByRowFilter(overwriteExpr);

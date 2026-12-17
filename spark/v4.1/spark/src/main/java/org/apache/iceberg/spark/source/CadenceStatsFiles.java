@@ -64,8 +64,9 @@ import org.apache.iceberg.util.PropertyUtil;
  *   <li>one {@code apache-datasketches-theta-v1} blob per column, with the {@code ndv} property:
  *       the standard NDV blob, readable by any engine that reads Iceberg statistics;
  *   <li>one {@value #CADENCE_BLOB_TYPE} blob: per column counts, lengths and bounds as JSON, and as
- *       properties the row count, the operation that produced the statistics and, for an append,
- *       the snapshot whose statistics it was merged onto;
+ *       properties the row count, the operation that produced the statistics, for an append or a
+ *       partial overwrite the snapshot whose statistics it was merged onto, and the number of rows
+ *       replaced by partial overwrites since the statistics were last exact;
  *   <li>one {@value #GROUP_BLOB_TYPE} blob per column group, with the {@code ndv} property: a theta
  *       sketch of the group's value tuples, its fields being the group's field ids in the group's
  *       order. Not the standard theta type: readers of that type (Iceberg's own Spark scans among
@@ -89,6 +90,8 @@ final class CadenceStatsFiles {
   static final String BASE_SNAPSHOT_PROPERTY = "base-snapshot-id";
   static final String APPEND = "append";
   static final String OVERWRITE = "overwrite";
+  static final String PARTIAL_OVERWRITE = "partial-overwrite";
+  static final String REPLACED_ROWS_PROPERTY = "replaced-rows";
   private static final String NO_BASE = "none";
 
   // Statistics files are immutable, so what was read from one can be kept.
@@ -114,7 +117,8 @@ final class CadenceStatsFiles {
 
   /**
    * Whether a statistics file still describes its snapshot. For a Cadence file: its row count
-   * matches the snapshot's total records, and an append's base is the snapshot's parent.
+   * matches the snapshot's total records, and the base of an append or a partial overwrite is the
+   * snapshot's parent.
    */
   static boolean isValid(Snapshot snapshot, StatisticsFile file) {
     Optional<BlobMetadata> cadence = cadenceBlob(file);
@@ -129,12 +133,25 @@ final class CadenceStatsFiles {
       return false;
     }
 
-    if (APPEND.equals(props.get(WRITE_OP_PROPERTY))) {
+    String writeOp = props.get(WRITE_OP_PROPERTY);
+    if (APPEND.equals(writeOp) || PARTIAL_OVERWRITE.equals(writeOp)) {
       String parent = snapshot.parentId() == null ? NO_BASE : String.valueOf(snapshot.parentId());
       return parent.equals(props.get(BASE_SNAPSHOT_PROPERTY));
     }
 
-    return OVERWRITE.equals(props.get(WRITE_OP_PROPERTY));
+    return OVERWRITE.equals(writeOp);
+  }
+
+  /**
+   * The rows replaced by partial overwrites since the statistics in a snapshot's file were last
+   * exact; 0 for a file that does not record it.
+   */
+  static long replacedRows(Table table, Snapshot snapshot) {
+    return fileFor(table, snapshot)
+        .flatMap(CadenceStatsFiles::cadenceBlob)
+        .map(blob -> blob.properties().get(REPLACED_ROWS_PROPERTY))
+        .map(Long::parseLong)
+        .orElse(0L);
   }
 
   /** The snapshot's total record count from its summary, or -1 if it is not recorded. */
@@ -359,6 +376,7 @@ final class CadenceStatsFiles {
       CadenceTableStats stats,
       String writeOp,
       Long baseSnapshotId,
+      long replacedRows,
       String createdBy) {
     List<CadenceColumnStats> columns =
         stats.columns().values().stream()
@@ -422,7 +440,9 @@ final class CadenceStatsFiles {
                   WRITE_OP_PROPERTY,
                   writeOp,
                   BASE_SNAPSHOT_PROPERTY,
-                  baseSnapshotId == null ? NO_BASE : String.valueOf(baseSnapshotId))));
+                  baseSnapshotId == null ? NO_BASE : String.valueOf(baseSnapshotId),
+                  REPLACED_ROWS_PROPERTY,
+                  String.valueOf(replacedRows))));
       writer.finish();
       return new GenericStatisticsFile(
           snapshot.snapshotId(),
